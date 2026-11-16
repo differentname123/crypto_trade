@@ -2230,14 +2230,23 @@ def apply_signal_2384(alt_df, btc_df):
 
 
 PAIR_STRATEGY_PREFIX = 'PAIR_SHORT_'
-PAIR_WEIGHT = 0.3
+PAIR_WEIGHT = 0.15
 PAIR_HOLD_HOURS = 72
+PAIR_HOLD_HOURS_BY_SOURCE = {'pair_1671': 120, 'pair_2384': 96}
+PAIR_MAX_CONCURRENT = 5
 PAIR_HISTORY_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), 'signal_data', 'signal_history_pair_short.csv',
 )
 PAIR_SIGNAL_COLS = SIGNAL_COLS + [
     'generated_at', 'source_strategies', 'source_signal_timestamp_ms', 'close_due_timestamp_ms',
 ]
+
+
+def _pair_hold_hours(sources):
+    """按来源策略返回持有小时数：2384=96h，1671=120h，同时命中取较长120h。"""
+    parts = [s.strip() for s in str(sources or '').split(',') if s.strip()]
+    hours = [PAIR_HOLD_HOURS_BY_SOURCE[p] for p in parts if p in PAIR_HOLD_HOURS_BY_SOURCE]
+    return max(hours) if hours else PAIR_HOLD_HOURS
 
 
 def _pair_now():
@@ -2299,7 +2308,7 @@ def _collect_pair_hits(symbol_dfs, hour):
 def _read_pair_history(history_file):
     if not os.path.exists(history_file):
         return pd.DataFrame(columns=PAIR_SIGNAL_COLS)
-    # 不将损坏历史当作空历史，否则会重开仓并丢失72H计时。
+    # 不将损坏历史当作空历史，否则会重开仓并丢失到期计时。
     history = pd.read_csv(history_file)
     if not set(PAIR_SIGNAL_COLS).issubset(history.columns):
         raise ValueError(f'Pair生成历史列不完整: {history_file}')
@@ -2307,11 +2316,20 @@ def _read_pair_history(history_file):
         history[column] = pd.to_numeric(history[column], errors='raise').astype('int64')
     history['price'] = pd.to_numeric(history['price'], errors='raise')
     pd.to_datetime(history['generated_at'], utc=True, errors='raise')
-    expected_due = history['source_signal_timestamp_ms'] + PAIR_HOLD_HOURS * 3600_000
+    if history.empty:
+        return history[PAIR_SIGNAL_COLS]
+    legacy_due = history['source_signal_timestamp_ms'] + PAIR_HOLD_HOURS * 3600_000
+    expected_due = (
+        history['source_signal_timestamp_ms']
+        + history['source_strategies'].map(_pair_hold_hours).astype('int64') * 3600_000
+    )
+    valid_due = history['close_due_timestamp_ms'].eq(expected_due) | history['close_due_timestamp_ms'].eq(legacy_due)
+    due_mismatch = history.groupby(['STRATEGY_NAME', 'symbol'])['close_due_timestamp_ms'].nunique().gt(1).any()
     expected_time = history['signal_timestamp_ms'].map(_fmt_bjt)
     if (history[['generated_at', 'STRATEGY_NAME', 'symbol', 'coin', 'event']].isna().any().any()
             or not (np.isfinite(history['price']) & (history['price'] > 0)).all()
-            or not history['close_due_timestamp_ms'].eq(expected_due).all()
+            or not valid_due.all()
+            or due_mismatch
             or not history['time'].eq(expected_time).all()
             or not history['event'].isin(['OPEN', 'CLOSE']).all()
             or not history['direction'].eq('SHORT').all()
@@ -2330,23 +2348,26 @@ def _sync_pair_history(history_file, new_opens, hour, generated_at, prices):
         raise TimeoutError(f'无法锁定Pair生成历史: {history_file}')
     tmp_path = f'{history_file}.{uuid.uuid4().hex}.tmp'
     try:
+        logger = setup_logger()
         history = _read_pair_history(history_file)
         keys = {(row.STRATEGY_NAME, row.symbol, row.event) for row in history.itertuples(index=False)}
         additions = []
-        for record in new_opens:
-            key = (record['STRATEGY_NAME'], record['symbol'], 'OPEN')
-            if key not in keys:
-                additions.append(record)
-                keys.add(key)
-        opens = history[history['event'] == 'OPEN'].to_dict('records') + additions.copy()
         now_ms = int(hour.value // 1_000_000)
-        for opened in opens:
-            key = (opened['STRATEGY_NAME'], opened['symbol'], 'CLOSE')
+
+        # 先处理所有已到期CLOSE，确保释放同币持仓锁和并发名额。
+        existing_opens = history[history['event'] == 'OPEN'].to_dict('records')
+        active_opens = []
+        for opened in existing_opens:
+            close_key = (opened['STRATEGY_NAME'], opened['symbol'], 'CLOSE')
+            if close_key in keys:
+                continue
             due_ms = int(opened['close_due_timestamp_ms'])
-            if due_ms > now_ms or key in keys:
+            if due_ms > now_ms:
+                active_opens.append(opened)
                 continue
             price = prices.get(opened['symbol'], float(opened['price']))
-            reason = 'Pair 72H整点批次到期'
+            hold_hours = max(1, int((due_ms - int(opened['source_signal_timestamp_ms'])) // 3600_000))
+            reason = f'Pair {hold_hours}H整点批次到期'
             if opened['symbol'] not in prices:
                 reason += '；行情缺失，估值沿用OPEN价格'
             closed = _build_record(
@@ -2360,7 +2381,31 @@ def _sync_pair_history(history_file, new_opens, hour, generated_at, prices):
                 'close_due_timestamp_ms': due_ms,
             })
             additions.append(closed)
+            keys.add(close_key)
+
+        active_symbols = {opened['symbol'] for opened in active_opens}
+        active_count = len(active_opens)
+        for record in sorted(new_opens, key=lambda item: item['symbol']):
+            key = (record['STRATEGY_NAME'], record['symbol'], 'OPEN')
+            if key in keys:
+                continue
+            if record['symbol'] in active_symbols:
+                logger.info(
+                    f"[Pair/SIGNAL] 同币持仓锁跳过开仓 | Symbol: [{record['symbol']}] | "
+                    f"Batch: [{record['STRATEGY_NAME']}]"
+                )
+                continue
+            if active_count >= PAIR_MAX_CONCURRENT:
+                logger.info(
+                    f"[Pair/SIGNAL] 达到并发上限跳过开仓 | Symbol: [{record['symbol']}] | "
+                    f"Batch: [{record['STRATEGY_NAME']}] | Active: [{active_count}/{PAIR_MAX_CONCURRENT}]"
+                )
+                continue
+            additions.append(record)
             keys.add(key)
+            active_symbols.add(record['symbol'])
+            active_count += 1
+
         if additions:
             new_rows = pd.DataFrame(additions, columns=PAIR_SIGNAL_COLS)
             history = new_rows if history.empty else pd.concat([history, new_rows], ignore_index=True)
@@ -2378,10 +2423,10 @@ def _sync_pair_history(history_file, new_opens, hour, generated_at, prices):
 
 def gen_pair_signal(proxy=None, target_time=None, history_file=None):
     """
-    山寨币做空标准事件：每小时合并1671/2384，首次生成整点+72H生成CLOSE。
+    山寨币做空标准事件：每小时合并1671/2384，按来源持有96H/120H到期生成CLOSE。
 
     保留 gen_pair_signal(proxy) 接口。旧 pair_signals.csv 是原始命中快照，
-    不作为已生成OPEN迁移；新的持久历史允许同币种不同小时独立计时。
+    不作为已生成OPEN迁移；新的持久历史开启同币种持仓锁与最大并发上限保护。
     """
     started_at = _pair_now()
     hour = _pair_target_hour(target_time) if target_time is not None else started_at.floor('h')
@@ -2401,12 +2446,13 @@ def gen_pair_signal(proxy=None, target_time=None, history_file=None):
     new_opens = []
     if hour == generated_hour:
         signal_ms = int(generated_hour.value // 1_000_000)
-        due_ms = signal_ms + PAIR_HOLD_HOURS * 3600_000
         strategy_name = PAIR_STRATEGY_PREFIX + generated_hour.tz_convert('Asia/Shanghai').strftime('%Y%m%d%H')
         for symbol, price, sources in hits:
+            hold_hours = _pair_hold_hours(sources)
+            due_ms = signal_ms + hold_hours * 3600_000
             record = _build_record(
                 strategy_name, symbol, symbol.split('/')[0], 'OPEN', 'SHORT', price,
-                f'Pair山寨币做空；来源: {sources}', signal_ms, PAIR_WEIGHT, PAIR_WEIGHT,
+                f'Pair山寨币做空({hold_hours}H)；来源: {sources}', signal_ms, PAIR_WEIGHT, PAIR_WEIGHT,
             )
             record.update({
                 'generated_at': generated_at.isoformat(), 'source_strategies': sources,

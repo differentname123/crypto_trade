@@ -23,7 +23,7 @@ import pandas as pd
 from common_utils import setup_logger, get_config
 from data_provider import InterProcessMutex
 from signal_generator import (
-    PAIR_STRATEGY_PREFIX, execute_trading_bot_workflow_pair,
+    PAIR_MAX_CONCURRENT, PAIR_STRATEGY_PREFIX, execute_trading_bot_workflow_pair,
     execute_trading_bot_high_fr_bear_div_short, execute_trading_bot_oi_decay_short,
     execute_trading_bot_vwap_reclaim_long, execute_trading_bot_workflow_XSR_long,
     execute_trading_bot_workflow_bottom_powder_short, execute_trading_bot_workflow_cross,
@@ -309,6 +309,25 @@ def _find_open_to_close(ssd_df):
     return None if active.empty else active.iloc[-1]
 
 
+def _active_pair_opens(ledger_df):
+    """Return active Pair opens (unclosed filled opens plus pending opens, deduped by record_id)."""
+    if ledger_df.empty:
+        return ledger_df
+    pair_df = ledger_df[ledger_df["strategy_name"].astype(str).str.startswith(PAIR_STRATEGY_PREFIX)]
+    if pair_df.empty:
+        return pair_df
+    active = _active_opens(pair_df)
+    pending = pair_df[
+        (pair_df["event"].astype(str).str.strip().str.upper() == EVENT_OPEN)
+        & (pair_df["exec_status"].astype(str).str.strip().str.upper() == ST_PENDING)
+    ]
+    if active.empty:
+        return pending
+    if pending.empty:
+        return active
+    return pd.concat([active, pending]).drop_duplicates(subset=["record_id"], keep="first")
+
+
 def _pair_scheduler_now():
     return pd.Timestamp.now('Asia/Shanghai').tz_localize(None).to_pydatetime()
 
@@ -571,10 +590,21 @@ class TradingWorker:
         ssd_key = sig["ssd_key"]
         ssd_df = _filter_ssd(ledger_df, sig)
 
-        if (sig["strategy_name"].startswith(PAIR_STRATEGY_PREFIX)
-                and ssd_df["event"].astype(str).str.upper().eq(EVENT_OPEN).any()):
-            self.log("info", "OPEN/SKIP", "Pair整点批次已有开仓记录，禁止重复提交", SSD=ssd_key)
-            return
+        if sig["strategy_name"].startswith(PAIR_STRATEGY_PREFIX):
+            if ssd_df["event"].astype(str).str.upper().eq(EVENT_OPEN).any():
+                self.log("info", "OPEN/SKIP", "Pair整点批次已有开仓记录，禁止重复提交", SSD=ssd_key)
+                return
+            active_pair = _active_pair_opens(ledger_df)
+            if not active_pair.empty:
+                active_symbols = set(active_pair["symbol"].astype(str))
+                if sig["symbol"] in active_symbols:
+                    self.log("info", "OPEN/SKIP", "Pair同币种仍有未平/挂单持仓，禁止重复开仓",
+                             SSD=ssd_key, Symbol=sig["symbol"])
+                    return
+                if len(active_pair) >= PAIR_MAX_CONCURRENT:
+                    self.log("info", "OPEN/SKIP", f"Pair全局并发已达上限({PAIR_MAX_CONCURRENT})，跳过新开仓",
+                             SSD=ssd_key, Symbol=sig["symbol"], ActiveCount=len(active_pair))
+                    return
 
         if _has_pending_order(open_order_cache, sig):
             self.log("warning", "OPEN/SKIP", "检测到同信号挂单，阻止重复发单", SSD=ssd_key, Prefix=sig["prefix"])
