@@ -552,23 +552,23 @@ class TradingWorker:
                      Reason=exc, Hint="若后续签名报时间偏差，检查本机时钟/网络延迟")
 
         equity = 0.0
+        equity_fetched = False
         for attempt in range(1, API_MAX_RETRY + 1):
             try:
                 equity = fetch_total_equity(self.exchange)
+                equity_fetched = True
+                self._last_equity = equity
+                break
             except Exception as exc:
                 equity = 0.0
                 self.log("warning", "PRELOAD/EQUITY", "权益接口异常，将重试", Attempt=f"{attempt}/{API_MAX_RETRY}",
                          Reason=exc)
-
-            if equity > 0:
-                self._last_equity = equity
-                break
             time.sleep(1)
 
-        if equity <= 0:
+        if not equity_fetched:
             equity = self._last_equity
             self.log("warning", "PRELOAD/EQUITY", "未取得有效权益，沿用上轮缓存",
-                     CachedEquity=f"{equity:.2f}", Impact="缓存也为 0 时本轮最终会被放弃")
+                     CachedEquity=f"{equity:.2f}", Impact="缓存为 0 时跳过实盘发单")
 
         position_cache = self._retry_fetch("持仓", lambda: fetch_positions_map(self.exchange))
         open_order_cache = self._retry_fetch("挂单", lambda: fetch_open_orders_grouped(self.exchange))
@@ -722,6 +722,11 @@ class TradingWorker:
 
     def execute_signals(self, target_time, total_equity, position_cache, open_order_cache, signal_df):
         started_at = time.perf_counter()
+        if total_equity <= 0:
+            self.log("warning", "EXEC/SKIP", "账户可用权益为 0，跳过实盘下单（已完成信号推演与落盘）",
+                     Target=target_time.strftime("%Y-%m-%d %H:%M:%S"))
+            return
+
         lower = target_time - timedelta(minutes=SIGNAL_WINDOW_MIN)
         upper = target_time + timedelta(minutes=SIGNAL_WINDOW_MIN)
 
@@ -1042,7 +1047,8 @@ class TradingWorker:
                 for attempt in range(1, API_MAX_RETRY + 1):
                     try:
                         equity, position_cache, open_order_cache = self.preload_account_state()
-                        if equity > 0 and position_cache is not None and open_order_cache is not None:
+                        # 只要持仓和挂单快照接口拉取完成（哪怕账户权益为0），快照即算成功
+                        if position_cache is not None and open_order_cache is not None:
                             preload_ok = True
                             break
                     except Exception as exc:
@@ -1052,10 +1058,11 @@ class TradingWorker:
                     time.sleep(3)
 
                 if not preload_ok:
-                    self.log("error", "SCHED/SKIP", "账户快照连续失败，放弃当前轮次", Attempts=API_MAX_RETRY,
-                             Next="60 秒后重新进入调度计算")
-                    time.sleep(60)
-                    continue
+                    self.log("warning", "SCHED/DEGRADE", "账户快照连续失败，本轮降级运行（跳过实盘下单，仅计算并更新信号）",
+                             Attempts=API_MAX_RETRY)
+                    position_cache = position_cache or {}
+                    open_order_cache = open_order_cache or {}
+                    equity = 0.0
 
                 if self.strategy_name == "pair":
                     trigger_at = next_run + timedelta(seconds=10)
