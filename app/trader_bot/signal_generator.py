@@ -2230,7 +2230,9 @@ def apply_signal_2384(alt_df, btc_df):
 
 
 PAIR_STRATEGY_PREFIX = 'PAIR_SHORT_'
-PAIR_WEIGHT = 0.15
+# 经 2021-09~2026-08（208笔含真实资金费率 + 1h-HIGH强平校验）及近两月实盘审计：
+# 25% 为 5 年历史复利极值顶点（26%+ 在 2025-11-20 TNSR 插针爆仓）；20% 为兼顾高复利与抗极端插针容错的最优单笔权重。
+PAIR_WEIGHT = 0.20
 PAIR_HOLD_HOURS = 72
 PAIR_HOLD_HOURS_BY_SOURCE = {'pair_1671': 120, 'pair_2384': 96}
 PAIR_MAX_CONCURRENT = 5

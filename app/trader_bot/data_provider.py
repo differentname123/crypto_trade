@@ -1722,30 +1722,30 @@ async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url,
                 break
             await asyncio.sleep(0.5)
 
-        # 4. 获取符合条件的标的 (重新 load_markets 确保拿到最新上下币状态)
+        # 4. 获取符合条件的标的 (重新 load_markets 确保拿到最新上下币状态，仅保留加密永续合约，剔除 TRADIFI_PERPETUAL 等美股/ETF合约)
         await _retry_async(lambda: exchange.load_markets(True), "刷新市场状态", log_prefix, attempts=3, delay=1.0)
         symbols = [
             s for s in exchange.symbols
             if exchange.market(s).get('linear')
                and exchange.market(s).get('active')
                and exchange.market(s).get('info', {}).get('status') == 'TRADING'
+               and exchange.market(s).get('info', {}).get('contractType') == 'PERPETUAL'
                and s.endswith(':USDT')
         ]
-        logger.info(f"{log_prefix} 🔍 全市场扫尾，发现 [{len(symbols)}] 个活跃 USDT 本位合约")
+        logger.info(f"{log_prefix} 🔍 全市场扫尾，发现 [{len(symbols)}] 个活跃 USDT 本位加密永续合约")
 
         # 5. 并发拉取更新与组装核对
-        updated_count = 0
-        skipped_count = 0
-        valid_data_dict = {}
-        invalid_symbols = []
+        sem = asyncio.Semaphore(12)
 
-        for symbol in symbols:
+        async def _process_symbol(symbol):
             file_name = get_symbol_filename(symbol)
             file_path = os.path.join(DATA_DIR_V2, file_name)
 
             df_local = pd.DataFrame()
             start_fetch_ms = current_hour_ms - max_history_ms
             need_fetch = True
+            updated = False
+            skipped = False
 
             # -- A. 读取本地缓存决定拉取策略 --
             if os.path.exists(file_path):
@@ -1755,7 +1755,7 @@ async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url,
                         local_last_ms = int(df_local['timestamp'].iloc[-1])
                         if local_last_ms >= current_hour_ms:
                             need_fetch = False
-                            skipped_count += 1
+                            skipped = True
                         else:
                             start_fetch_ms = max(local_last_ms - (24 * 3600 * 1000), current_hour_ms - max_history_ms)
                 except Exception as e:
@@ -1763,29 +1763,39 @@ async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url,
 
             df_combined = df_local
 
-            # -- B. 增量拉取与合并 --
+            # -- B. 按剩余缺口动态选最小权重 limit 并发增量拉取与原子落盘 --
             if need_fetch:
                 all_new_klines = []
                 curr_start = start_fetch_ms
 
                 try:
-                    while curr_start <= current_hour_ms:
-                        klines = await _retry_async(
-                            lambda: exchange.fetch_ohlcv(symbol, '1h', since=curr_start, limit=1500),
-                            f"拉取 {symbol} 历史", log_prefix, attempts=3, delay=1.0
-                        )
-                        if not klines:
-                            break
-                        valid_klines = [k for k in klines if k[0] <= current_hour_ms]
-                        all_new_klines.extend(valid_klines)
+                    async with sem:
+                        while curr_start <= current_hour_ms:
+                            need_bars = max(1, int((current_hour_ms - curr_start) // 3_600_000) + 1)
+                            if need_bars <= 99:
+                                req_limit = 99
+                            elif need_bars <= 499:
+                                req_limit = 499
+                            elif need_bars <= 1000:
+                                req_limit = 1000
+                            else:
+                                req_limit = 1500
 
-                        if len(klines) < 1500:
-                            break
-                        curr_start = klines[-1][0] + (3600 * 1000)
-                        await asyncio.sleep(0.05)
+                            klines = await _retry_async(
+                                lambda s=curr_start, l=req_limit: exchange.fetch_ohlcv(symbol, '1h', since=s, limit=l),
+                                f"拉取 {symbol} 历史", log_prefix, attempts=3, delay=1.0
+                            )
+                            if not klines:
+                                break
+                            valid_klines = [k for k in klines if k[0] <= current_hour_ms]
+                            all_new_klines.extend(valid_klines)
+
+                            if len(klines) < req_limit:
+                                break
+                            curr_start = klines[-1][0] + (3600 * 1000)
                 except Exception as e:
                     logger.error(f"{log_prefix} ❌ {symbol} 数据拉取中断: {e}")
-                    continue
+                    return symbol, None, None, updated, skipped
 
                 if all_new_klines:
                     df_new = pd.DataFrame(all_new_klines, columns=KLINE_COLS)
@@ -1795,14 +1805,22 @@ async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url,
                     df_combined = df_combined.sort_values('timestamp').reset_index(drop=True)
                     df_combined['timestamp'] = df_combined['timestamp'].astype('int64')
 
-                    # 磁盘写入
-                    df_combined.tail(required_kline_count + 24).to_csv(file_path, index=False)
-                    updated_count += 1
+                    # 原子磁盘写入，防止中断损坏缓存
+                    tmp_path = f"{file_path}.{uuid.uuid4().hex}.tmp"
+                    try:
+                        df_combined.tail(required_kline_count + 24).to_csv(tmp_path, index=False)
+                        _atomic_replace(tmp_path, file_path, log_prefix=log_prefix)
+                    finally:
+                        if os.path.exists(tmp_path):
+                            try:
+                                os.remove(tmp_path)
+                            except OSError:
+                                pass
+                    updated = True
 
             # -- C. 严格校验器 (Data Validator) --
             if df_combined.empty:
-                invalid_symbols.append((symbol, "数据最终为空"))
-                continue
+                return symbol, None, "数据最终为空", updated, skipped
 
             df_combined['timestamp'] = df_combined['timestamp'].astype('int64')
             df_check = df_combined.set_index('timestamp').sort_index()
@@ -1811,25 +1829,35 @@ async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url,
             df_check = df_check[df_check.index <= current_hour_ms]
 
             if len(df_check) < required_kline_count:
-                invalid_symbols.append(
-                    (symbol, f"K线数量不足 (仅有 {len(df_check)} 根，需要 {required_kline_count} 根)"))
-                continue
+                return symbol, None, f"K线数量不足 (仅有 {len(df_check)} 根，需要 {required_kline_count} 根)", updated, skipped
 
             # 截取最后的 required_kline_count 行 (70天)
             tail_df = df_check.tail(required_kline_count)
 
             if tail_df.index[-1] != current_hour_ms:
-                invalid_symbols.append(
-                    (symbol, f"未能对齐目标收盘整点 (最后数据时间为 {_format_bj_time(tail_df.index[-1])})"))
-                continue
+                return symbol, None, f"未能对齐目标收盘整点 (最后数据时间为 {_format_bj_time(tail_df.index[-1])})", updated, skipped
 
             time_diffs = tail_df.index.to_series().diff().dropna()
             if not (time_diffs == 3600000).all():
-                invalid_symbols.append((symbol, "1小时K线内部存在断层/间断"))
-                continue
+                return symbol, None, "1小时K线内部存在断层/间断", updated, skipped
 
             # 测试合格，归档入库
-            valid_data_dict[symbol] = tail_df.reset_index()
+            return symbol, tail_df.reset_index(), None, updated, skipped
+
+        results = await asyncio.gather(*(_process_symbol(s) for s in symbols))
+        updated_count = 0
+        skipped_count = 0
+        valid_data_dict = {}
+        invalid_symbols = []
+        for symbol, valid_df, invalid_reason, updated, skipped in results:
+            if updated:
+                updated_count += 1
+            if skipped:
+                skipped_count += 1
+            if valid_df is not None:
+                valid_data_dict[symbol] = valid_df
+            elif invalid_reason is not None:
+                invalid_symbols.append((symbol, invalid_reason))
 
         # 6. 归档总结
         logger.info(f"\n=================== 信号交付报告 ===================")
