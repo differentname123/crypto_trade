@@ -21,6 +21,8 @@ def setup_logger(log_dir="logs", app_name="BinanceBot", force_reset=False):
     初始化全局日志配置。
     force_reset=True: 专为多进程子进程设计，强制清除从父进程继承的 Handler，重新绑定独立文件。
     """
+    if not os.path.isabs(log_dir):
+        log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), log_dir)
     os.makedirs(log_dir, exist_ok=True)
 
     # 获取根记录器

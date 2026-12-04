@@ -62,6 +62,8 @@ pd.set_option('display.width', 1000)
 
 # ----------------------------- 全局常量 -----------------------------
 MS_PER_DAY = 86_400_000
+_MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+_DEFAULT_DATA_DIR = os.path.join(_MODULE_DIR, "data")
 KLINE_COLS = ['timestamp', 'open', 'high', 'low', 'close', 'volume']
 FUNDING_COLS = ['timestamp', 'fundingRate', 'symbol']
 OI_COLS = ['timestamp', 'oi_amount']
@@ -84,6 +86,13 @@ _GC_MIN_INTERVAL_SEC = 600  # GC 节流：同一目录最多 10 分钟扫一次
 def _format_bj_time(ts_ms):
     """毫秒时间戳 → 北京时间字符串。全局唯一时间口径，彻底消除日志中的时区歧义。"""
     return pd.to_datetime(ts_ms, unit='ms').tz_localize('UTC').tz_convert('Asia/Shanghai').strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _resolve_cache_dir(cache_dir="data"):
+    """相对路径统一锚定到 data_provider.py 所在目录，避免从项目根目录启动时读写错目录。"""
+    if not cache_dir:
+        return _DEFAULT_DATA_DIR
+    return cache_dir if os.path.isabs(cache_dir) else os.path.join(_MODULE_DIR, cache_dir)
 
 
 def _cache_path(cache_dir, symbol, tail):
@@ -125,6 +134,19 @@ def _ensure_no_running_loop():
         raise RuntimeError("检测到已存在运行中的异步事件循环。\n请在顶部执行：import nest_asyncio; nest_asyncio.apply()")
 
 
+def _is_rate_limit_error(err):
+    """识别 Binance HTTP 429 / -1003 等权重限频异常，以便延长退避窗口并放宽重试次数。"""
+    cls_name = type(err).__name__.lower()
+    msg = str(err).lower()
+    return (
+        "ratelimit" in cls_name
+        or "429" in msg
+        or "-1003" in msg
+        or "too many requests" in msg
+        or "request weight" in msg
+    )
+
+
 async def _retry_async(action, what, log_prefix="", attempts=3, delay=2.0, expo=False):
     """
     统一异步重试装甲（全链路防断网核心）。抵御代理抖动 / WinError 64 闪断 / 交易所瞬时限流。
@@ -132,20 +154,31 @@ async def _retry_async(action, what, log_prefix="", attempts=3, delay=2.0, expo=
     行为    : 重试耗尽后抛出最后一次异常，由调用方决定「跳过该币」还是「上抛终止」。
     """
     last_err = None
-    for i in range(1, max(1, attempts) + 1):
+    max_attempts = max(1, attempts)
+    i = 0
+    while i < max_attempts:
+        i += 1
         try:
             return await action()
         except asyncio.CancelledError:
             raise
         except Exception as e:
             last_err = e
-            if i >= attempts:
+            is_rate_limit = _is_rate_limit_error(e)
+            if is_rate_limit and max_attempts < 5:
+                max_attempts = 5
+            if i >= max_attempts:
                 break
             wait = delay * (2 ** (i - 1)) if expo else delay
-            logger.warning(f"{log_prefix} [RETRY] ⚠️ {what} 失败 | 第=[{i}/{attempts}]次 错误=[{e}] "
+            if is_rate_limit:
+                wait = min(65.0, max(wait, 15.0 * i))
+                retry_match = re.search(r"retry-after[:=\s]+(\d+)", str(e), re.IGNORECASE)
+                if retry_match:
+                    wait = max(wait, float(retry_match.group(1)) + 1.0)
+            logger.warning(f"{log_prefix} [RETRY] ⚠️ {what} 失败 | 第=[{i}/{max_attempts}]次 错误=[{e}] "
                            f"| [{wait:.1f}s] 后重试（可能原因：网络闪断 / 代理不稳 / 交易所限流）")
             await asyncio.sleep(wait)
-    logger.error(f"{log_prefix} [RETRY] ❌ {what} 连续 [{attempts}] 次全部失败，放弃本次请求 | 末次错误=[{last_err}]")
+    logger.error(f"{log_prefix} [RETRY] ❌ {what} 连续 [{max_attempts}] 次全部失败，放弃本次请求 | 末次错误=[{last_err}]")
     raise last_err
 
 
@@ -691,6 +724,7 @@ def load_local_cache(symbol_list, start_time_ms, timeframe_ms, timeframe, cache_
     出参形貌：(memory_pool={symbol: {ts: [ts,o,h,l,c,v]}}, fetch_since_map={symbol: since_ms})
     """
     t0 = time.time()
+    cache_dir = _resolve_cache_dir(cache_dir)
     memory_pool = {sym: {} for sym in symbol_list}
     fetch_since_map = {sym: start_time_ms for sym in symbol_list}
     hits, loaded_rows, broken = 0, 0, []
@@ -765,6 +799,7 @@ def _write_kline_cache_files(full_dfs, cache_dir, timeframe, log_prefix="",
     （后台线程专用）K 线缓存落盘：文件级跨进程读写锁 + merge-on-write + 原子覆盖。
     """
     t0 = time.time()
+    cache_dir = _resolve_cache_dir(cache_dir)
     io_size, merged_rows, no_lock, failed = 0, 0, [], []
     os.makedirs(cache_dir, exist_ok=True)
 
@@ -861,6 +896,7 @@ def dispatch_kline_background_save(memory_pool_copy, timeframe, cache_dir="data"
     入参形貌：memory_pool_copy={symbol: {ts: [ts,o,h,l,c,v]}}
     调用后所有权交给后台线程，调用方及其协程不得继续读写该池；名称保留以兼容原关键字参数。
     """
+    cache_dir = _resolve_cache_dir(cache_dir)
 
     def _task():
         try:
@@ -1063,13 +1099,14 @@ def parse_time_params(exchange, timeframe, days, target_time_str):
 
 
 async def _async_core_sniping_orchestrator(symbol_list, timeframe, days, target_time_str,
-                                           use_ws, use_rest, proxy_url):
+                                           use_ws, use_rest, proxy_url, cache_dir="data"):
     """
     K 线狙击主编排。链路：建连 → 缓存装载 → HIST-1 历史追赶 → 休眠至 target →
     HIST-2 缺口二次补齐 + WS 点火 → 收盘前 5s 点燃脉冲 REST → 全员收线放行（或 60s 硬熔断）
     → 逐币销毁 memory_pool 并构建紧凑 DataFrame → 后台落盘 & 主线程立即返回。
     """
     t_start = time.time()
+    cache_dir = _resolve_cache_dir(cache_dir)
     log_prefix = f"[T-{uuid.uuid4().hex[:4].upper()}]"
     exchange = await _open_exchange(proxy_url, "INIT", log_prefix)
 
@@ -1078,7 +1115,7 @@ async def _async_core_sniping_orchestrator(symbol_list, timeframe, days, target_
             exchange, timeframe, days, target_time_str)
 
         memory_pool, fetch_since_map = load_local_cache(
-            symbol_list, start_time_ms, timeframe_ms, timeframe, log_prefix=log_prefix)
+            symbol_list, start_time_ms, timeframe_ms, timeframe, cache_dir=cache_dir, log_prefix=log_prefix)
 
         queue = asyncio.Queue()
         completion_event = asyncio.Event()
@@ -1178,7 +1215,7 @@ async def _async_core_sniping_orchestrator(symbol_list, timeframe, days, target_
                            f"| 涉及=[{len(gaps)}/{len(symbol_list)}] 应有行数=[{expected_rows}] 明细={gaps[:5]}")
 
         # 后台交接
-        dispatch_kline_background_save(save_dfs, timeframe, cache_dir="data", log_prefix=log_prefix,
+        dispatch_kline_background_save(save_dfs, timeframe, cache_dir=cache_dir, log_prefix=log_prefix,
                                        max_cache_rows=row_limit)
 
         logger.info(f"{log_prefix} [EXIT] 🎉 主任务零阻塞闪现交付 "
@@ -1197,6 +1234,7 @@ def _load_records_cache(symbol_list, cache_dir, file_tail, columns, numeric_cols
     入参形貌：columns 首列必须为 'timestamp'；numeric_cols 中的列做 float 化（NaN → 0.0 防御填充）
     出参形貌：(memory_pool={symbol: {ts: {col: val}}}, max_ts_map={symbol: 最大缓存ts})
     """
+    cache_dir = _resolve_cache_dir(cache_dir)
     memory_pool = {sym: {} for sym in symbol_list}
     max_ts_map = {sym: 0 for sym in symbol_list}
     os.makedirs(cache_dir, exist_ok=True)
@@ -1236,6 +1274,7 @@ def _dispatch_records_save(memory_pool_copy, cache_dir, file_tail, columns, tag,
     → 临时文件 + 原子覆盖，避免半截文件损坏缓存。
     : 与 K 线不同，此处未使用跨进程读写锁；多进程同时落盘同一币种存在互相覆盖风险，待业务确认。
     """
+    cache_dir = _resolve_cache_dir(cache_dir)
 
     def _task():
         os.makedirs(cache_dir, exist_ok=True)
@@ -1542,10 +1581,11 @@ def snipe_kline_data(symbol_list, timeframe, days, target_time_str,
     :return: {symbol: DataFrame[timestamp, open, high, low, close, volume]}（key 与传入 symbol_list 完全一致）
     """
     _ensure_no_running_loop()
+    cache_dir = _resolve_cache_dir(cache_dir)
 
     def _run_core():
         return asyncio.run(_async_core_sniping_orchestrator(
-            symbol_list, timeframe, days, target_time_str, use_ws, use_rest, proxy_url))
+            symbol_list, timeframe, days, target_time_str, use_ws, use_rest, proxy_url, cache_dir=cache_dir))
 
     if not symbol_list:
         return {}
@@ -1653,7 +1693,7 @@ def snipe_oi_data(symbol_list, timeframe, days, target_time_str, proxy_url=None)
 # =====================================================================
 # ➕ 模块九：新增融合功能区 (历史1h K线更新与实时信号组装)
 # =====================================================================
-DATA_DIR_V2 = './data/history'
+DATA_DIR_V2 = os.path.join(_DEFAULT_DATA_DIR, 'history')
 REQUIRED_KLINE_COUNT = 70 * 24
 
 

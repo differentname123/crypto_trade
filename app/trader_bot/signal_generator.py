@@ -40,6 +40,8 @@ from data_provider import (
     snipe_and_update_hourly_signals,
 )
 
+_SIGNAL_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'signal_data')
+
 SIGNAL_COLS = [
     'time', 'action', 'coin', 'direction', 'event', 'price', 'reason',
     'target_weight', 'pnl', 'top_k', 'max_weight', 'signal_timestamp_ms',
@@ -202,7 +204,7 @@ def _sync_persistent_signal_ledger(history_file, symbol, new_record, cols):
     common_utils: 历史 CSV 读取失败按原设计视为空账本继续运行，这会优先保证信号链路可用性，
            但损坏文件可能造成持仓状态丢失；业务上若更看重一致性，应改为失败即停止。
     """
-    history_file = os.path.join('signal_data', history_file)
+    history_file = history_file if os.path.isabs(history_file) else os.path.join(_SIGNAL_DATA_DIR, history_file)
     os.makedirs(os.path.dirname(history_file), exist_ok=True)
 
     history = pd.DataFrame(columns=cols)
@@ -1007,7 +1009,7 @@ def _run_signal_workflow(label, target_time, symbol_list, timeframe, bar_minutes
         )
     print_top_long_latest_signals(final_df, logger, timeframe=timeframe)
 
-    output_path = os.path.join('signal_data', output_path)
+    output_path = output_path if os.path.isabs(output_path) else os.path.join(_SIGNAL_DATA_DIR, output_path)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
     final_df.to_csv(output_path, index=False, encoding='utf-8-sig')
@@ -1462,7 +1464,7 @@ def run_live_pipeline(minute_klines_list, strategy_params_list, logger):
             latest_signals = pd.DataFrame()
         else:
             ledger['time'] = pd.to_datetime(ledger['time']) + pd.Timedelta(hours=4)
-            ledger['signal_timestamp_ms'] = ledger['time'].astype('int64') // 10 ** 6
+            ledger['signal_timestamp_ms'] = ledger['time'].dt.as_unit('ms').astype('int64')
             ledger['time'] = (
                 ledger['time'].dt.tz_localize('UTC')
                 .dt.tz_convert('Asia/Shanghai')
@@ -1511,7 +1513,7 @@ def run_live_pipeline(minute_klines_list, strategy_params_list, logger):
         # 【最终方案】：统一使用带字段列结构的空表返回，避免 `orient="table"` 序列化崩溃
         return pd.DataFrame(columns=SIGNAL_COLS)
 
-    output_path = os.path.join('signal_data', 'live_simulation_logs.csv')
+    output_path = os.path.join(_SIGNAL_DATA_DIR, 'live_simulation_logs.csv')
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
     final_ledger = pd.concat(all_ledgers, ignore_index=True)
@@ -1828,7 +1830,7 @@ def _run_factor_workflow(label, target_time, symbol_list, proxy_url, signal_fn, 
         ['timestamp', 'symbol']
     ).reset_index(drop=True)
 
-    output_path = os.path.join('signal_data', f'{label}_signals.csv')
+    output_path = os.path.join(_SIGNAL_DATA_DIR, f'{label}_signals.csv')
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     final_df.to_csv(output_path, index=False, encoding='utf-8-sig')
     # logger.info(
@@ -2236,9 +2238,7 @@ PAIR_WEIGHT = 0.20
 PAIR_HOLD_HOURS = 72
 PAIR_HOLD_HOURS_BY_SOURCE = {'pair_1671': 120, 'pair_2384': 96}
 PAIR_MAX_CONCURRENT = 5
-PAIR_HISTORY_FILE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), 'signal_data', 'signal_history_pair_short.csv',
-)
+PAIR_HISTORY_FILE = os.path.join(_SIGNAL_DATA_DIR, 'signal_history_pair_short.csv')
 PAIR_SIGNAL_COLS = SIGNAL_COLS + [
     'generated_at', 'source_strategies', 'source_signal_timestamp_ms', 'close_due_timestamp_ms',
 ]
