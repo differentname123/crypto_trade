@@ -1098,7 +1098,7 @@ class TradingWorker:
 # 凭证由 gateway 的 open_session 按 EXCHANGE_PLATFORM 自动从配置文件读取，无需硬编码
 WORKER_CONFIGS = [
     # {"account": "mama",   "strategy": "cross"},
-    {"account": "myself", "strategy": "cross"},
+    {"account": "myself", "strategy": "pair"},
     # {"account": "nana",   "strategy": "cross"},
     # {"account": "qiqi",   "strategy": "cross"},
     # {"account": "nana",   "strategy": "pair"},
