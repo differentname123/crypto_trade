@@ -14,6 +14,7 @@ import platform
 import threading
 import time
 import traceback
+import unicodedata
 import uuid
 import logging
 from datetime import datetime, timedelta
@@ -23,7 +24,7 @@ import pandas as pd
 from common_utils import setup_logger, get_config
 from data_provider import InterProcessMutex
 from signal_generator import (
-    PAIR_MAX_CONCURRENT, PAIR_STRATEGY_PREFIX, execute_trading_bot_workflow_pair,
+    PAIR_HISTORY_FILE, PAIR_MAX_CONCURRENT, PAIR_STRATEGY_PREFIX, execute_trading_bot_workflow_pair,
     execute_trading_bot_high_fr_bear_div_short, execute_trading_bot_oi_decay_short,
     execute_trading_bot_vwap_reclaim_long, execute_trading_bot_workflow_XSR_long,
     execute_trading_bot_workflow_bottom_powder_short, execute_trading_bot_workflow_cross,
@@ -326,6 +327,56 @@ def _active_pair_opens(ledger_df):
     if pending.empty:
         return active
     return pd.concat([active, pending]).drop_duplicates(subset=["record_id"], keep="first")
+
+
+def _display_width(text):
+    """计算终端显示宽度（全角中文/Emoji计2列，半角ASCII计1列），保证边框对齐。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in str(text))
+
+
+def _pad_display(text, width):
+    """按终端显示宽度右补空格，兼容全半角混排。"""
+    text = str(text)
+    return text + " " * max(0, width - _display_width(text))
+
+
+def _load_pair_close_due_map(history_file=PAIR_HISTORY_FILE):
+    """从 Pair 信号历史读取各未平仓批次的预计到期平仓毫秒时间戳。"""
+    if not history_file or not os.path.isfile(history_file):
+        return {}
+    try:
+        df = pd.read_csv(history_file, usecols=["STRATEGY_NAME", "symbol", "event", "close_due_timestamp_ms"])
+    except Exception:
+        return {}
+    if df.empty:
+        return {}
+    opens = df[df["event"].astype(str).str.strip().str.upper() == EVENT_OPEN]
+    due_map = {}
+    for _, row in opens.iterrows():
+        due_val = pd.to_numeric(row.get("close_due_timestamp_ms"), errors="coerce")
+        if pd.notna(due_val) and due_val > 0:
+            due_map[(str(row.get("STRATEGY_NAME", "")).strip(), str(row.get("symbol", "")).strip())] = int(due_val)
+    return due_map
+
+
+def _format_close_countdown(due_ms, now_ts=None):
+    """将到期毫秒时间戳格式化为北京时间剩余时长与预计平仓时间。"""
+    if due_ms is None or pd.isna(due_ms):
+        return "N/A"
+    due_ts = pd.to_datetime(int(due_ms), unit="ms", utc=True).tz_convert("Asia/Shanghai")
+    now_ts = now_ts or pd.Timestamp.now("Asia/Shanghai")
+    rem_sec = int((due_ts - now_ts).total_seconds())
+    due_str = due_ts.strftime("%m-%d %H:%M")
+    if rem_sec <= 0:
+        return f"已到期({due_str})"
+    total_min = rem_sec // 60
+    days, rem_min = divmod(total_min, 1440)
+    hours, mins = divmod(rem_min, 60)
+    if days > 0:
+        return f"剩{days}天{hours:02d}h({due_str})"
+    if hours > 0:
+        return f"剩{hours}h{mins:02d}m({due_str})"
+    return f"剩{mins}m({due_str})"
 
 
 def _pair_scheduler_now():
@@ -795,7 +846,18 @@ class TradingWorker:
                 self.log("warning", "SUMMARY/PRICE", "获取最新价格失败，部分收益数据将不可用", Reason=e)
         # ====================================================================
 
-        lines = []
+        pair_due_map = (
+            _load_pair_close_due_map()
+            if (
+                self.strategy_name == "pair"
+                or active_opens["strategy_name"].astype(str).str.startswith(PAIR_STRATEGY_PREFIX).any()
+            )
+            else {}
+        )
+        show_close_due = self.strategy_name == "pair" or bool(pair_due_map)
+        now_bjt = pd.Timestamp.now("Asia/Shanghai")
+
+        bodies = []
         for _, row in active_opens.iterrows():
             symbol = str(row.get("symbol", "")).strip()
             direction = str(row.get("direction", "")).strip().upper()
@@ -839,26 +901,36 @@ class TradingWorker:
             # 使用方向图标和对齐排版增强视觉辨识度
             icon = "📈 [多]" if direction == "LONG" else "📉 [空]" if direction == "SHORT" else "⚪ [无]"
 
-            # 扩展 f-string，加入开仓、现价、涨跌幅及收益
-            line = (f" │ {icon} 标的: {symbol:<14} 开仓: {price_display:<9} 现价: {latest_price_str:<9} "
+            # 扩展 f-string，加入开仓、现价、涨跌幅、收益及（Pair策略）预计平仓倒计时
+            body = (f" {icon} 标的: {symbol:<14} 开仓: {price_display:<9} 现价: {latest_price_str:<9} "
                     f"涨跌: {pnl_ratio_str:<9} 收益: {pnl_value_str:<8} "
-                    f"账本: {ledger_amt:<7} 实际: {exchange_amt:<7} ID: {str(row.get('record_id', ''))[:8]:<8} │")
-            lines.append(line)
+                    f"账本: {ledger_amt:<7} 实际: {exchange_amt:<7}")
+            if show_close_due:
+                due_ms = pair_due_map.get((str(row.get("strategy_name", "")).strip(), symbol))
+                due_text = _format_close_countdown(due_ms, now_bjt) if due_ms else "N/A"
+                body += f" 平仓: {_pad_display(due_text, 21)}"
+            body += f" ID: {str(row.get('record_id', ''))[:8]:<8} "
+            bodies.append(body)
 
-        self.log("info", "SUMMARY/POSITION", "本轮结束", TheoreticalOpen=f"{len(lines)}笔",
+        self.log("info", "SUMMARY/POSITION", "本轮结束", TheoreticalOpen=f"{len(bodies)}笔",
                  Equity=f"{current_equity:.2f}")
 
-        # 增加高对比度边框，因新增内容调整边框长度为 130（精算中英文字符终端全半角占位比）
-        box_width = 130
+        title = f" 💰 账户: [ {self.account_alias} ] | 权益: [ {current_equity:.2f} ] | 策略: [ {self.strategy_name} ] | 当前持仓明细 "
+        box_width = max(130, _display_width(title) + 2, max((_display_width(b) for b in bodies), default=0))
+        lines = [f" │{_pad_display(body, box_width)}│" for body in bodies]
+
+        pad_total = max(0, box_width - _display_width(title))
+        left_pad = pad_total // 2
+        right_pad = pad_total - left_pad
+        title_line = f" │{' ' * left_pad}{title}{' ' * right_pad}│"
+
         border_top = " ┍" + "━" * box_width + "┑"
         border_mid = " ┝" + "━" * box_width + "┥"
         border_bot = " ┕" + "━" * box_width + "┙"
 
-        title = f" 💰 账户: [ {self.account_alias} ] | 权益: [ {current_equity:.2f} ] | 策略: [ {self.strategy_name} ] | 当前持仓明细 "
-
         display_block = (
                 f"\n{border_top}\n"
-                f" │ {title.center(box_width - 2, ' ')} │\n"
+                f"{title_line}\n"
                 f"{border_mid}\n" +
                 "\n".join(lines) +
                 f"\n{border_bot}"

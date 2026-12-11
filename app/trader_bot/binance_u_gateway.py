@@ -260,6 +260,20 @@ def init_exchange(api_key, secret_key, proxies=None):
         exchange.load_time_difference()
         initial_diff = exchange.options.get('timeDifference', 0)
         exchange.load_markets()
+        try:
+            restr = exchange.sapiGetAccountApiRestrictions()
+            if isinstance(restr, dict) and 'enableFutures' in restr:
+                if not restr.get('enableFutures'):
+                    logger.error(
+                        "[网关/权限告警] 当前 API Key 未开启合约交易权限 (enableFutures=False)！"
+                        "真实下单将报 -2015 拒单，请检查币安后台权限或是否超过 90 天未绑 IP 白名单已自动回收。"
+                    )
+                else:
+                    logger.info(
+                        f"[网关/权限自检] 合约交易权限正常 | enableFutures: [True] | ipRestrict: [{restr.get('ipRestrict')}]"
+                    )
+        except Exception as perm_exc:
+            logger.warning(f"[网关/权限自检] 跳过权限查询（不影响正常建连） | Reason: [{perm_exc}]")
         logger.info(f"[网关/初始化] 会话建立成功 | 关键参数: <补偿漂移 {initial_diff}ms> | 结果: [OK]")
         return exchange
     except Exception as e:
