@@ -10,6 +10,9 @@ import io
 import json
 import multiprocessing
 import os
+for _env_key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env_key, "1")
+
 import platform
 import threading
 import time
@@ -1194,6 +1197,22 @@ def _run_worker_process(cfg):
 
 
 def main():
+    if not WORKER_CONFIGS:
+        print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] WORKER_CONFIGS 为空，无任务可启动。")
+        return
+
+    if len(WORKER_CONFIGS) == 1:
+        cfg = WORKER_CONFIGS[0]
+        print(
+            f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] "
+            f"单任务直跑模式启动: {cfg['account']}-{cfg['strategy']} (PID: {os.getpid()})"
+        )
+        try:
+            _run_worker_process(cfg)
+        except KeyboardInterrupt:
+            print("\n收到退出信号，系统安全终止。")
+        return
+
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] 启动多账号、多策略并行调度中心(多进程模式)...")
 
     processes = []

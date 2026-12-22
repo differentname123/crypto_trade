@@ -252,7 +252,12 @@ def init_exchange(api_key, secret_key, proxies=None):
     try:
         config = {
             'apiKey': api_key, 'secret': secret_key, 'enableRateLimit': True,
-            'options': {'defaultType': 'future', 'adjustForTimeDifference': True, 'recvWindow': 10000}
+            'options': {
+                'defaultType': 'future',
+                'fetchMarkets': {'types': ['linear']},
+                'adjustForTimeDifference': True,
+                'recvWindow': 10000,
+            }
         }
         if proxies: config['proxies'] = proxies
         exchange = ccxt.binance(config)

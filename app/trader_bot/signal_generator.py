@@ -2279,19 +2279,33 @@ def _pair_kline_frame(frame, last_bar):
     return frame.loc[frame.index <= last_bar].tail(1600)
 
 
+def _load_pair_source(source):
+    """兼容内存 DataFrame 与本地 CSV 路径；按需仅读取 timestamp/close 两列以降低峰值内存。"""
+    if source is None:
+        return None
+    if isinstance(source, (str, os.PathLike)):
+        if not os.path.exists(source):
+            return None
+        df = pd.read_csv(source, usecols=['timestamp', 'close'])
+        return None if df.empty else df
+    return None if source.empty else source
+
+
 def _collect_pair_hits(symbol_dfs, hour):
     """历史只作预热，只接受刚闭合的小时K线；两个参数组按币合并。"""
     last_bar = hour - pd.Timedelta(hours=1)
-    btc_source = symbol_dfs.get('BTC/USDT:USDT')
-    btc_df = (_pair_kline_frame(btc_source, last_bar)
-              if btc_source is not None and not btc_source.empty else None)
+    btc_raw = _load_pair_source(symbol_dfs.get('BTC/USDT:USDT'))
+    btc_df = _pair_kline_frame(btc_raw, last_bar) if btc_raw is not None else None
     btc_ready = btc_df is not None and last_bar in btc_df.index
     hits, prices, complete = [], {}, btc_ready
-    # 逐币准备预热数据，不额外保留一份全市场1600根K线副本。
+    # 逐币流式读取并算完即丢，不把全市场 500+ 币 K 线同时留在内存。
     for symbol, source in symbol_dfs.items():
-        if symbol == 'BTC/USDT:USDT' or source is None or source.empty:
+        if symbol == 'BTC/USDT:USDT':
             continue
-        alt_df = _pair_kline_frame(source, last_bar)
+        raw = _load_pair_source(source)
+        if raw is None:
+            continue
+        alt_df = _pair_kline_frame(raw, last_bar)
         if last_bar not in alt_df.index:
             complete = False
             continue
@@ -2503,8 +2517,8 @@ def gen_pair_signal(proxy=None, target_time=None, history_file=None, funding_sta
     hits, prices, complete = [], {}, False
     try:
         last_bar_ms = int((hour - pd.Timedelta(hours=1)).value // 1_000_000)
-        symbol_dfs = snipe_and_update_hourly_signals(last_bar_ms, proxy=proxy)
-        hits, prices, complete = _collect_pair_hits(symbol_dfs or {}, hour)
+        symbol_sources = snipe_and_update_hourly_signals(last_bar_ms, proxy=proxy, return_frames=False)
+        hits, prices, complete = _collect_pair_hits(symbol_sources or {}, hour)
     except Exception as exc:
         logger.warning(f'[Pair/SIGNAL] 取数或计算失败，仅处理历史到期CLOSE | Reason: [{exc}]')
 

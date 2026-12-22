@@ -208,7 +208,11 @@ async def _open_exchange(proxy_url, tag, log_prefix=""):
     统一建连币安永续（defaultType=swap）：按需注入代理、放宽超时，并为 load_markets 覆盖
     指数退避重试。初始化失败会先释放连接再上抛，绝不泄漏 session。
     """
-    config = {'enableRateLimit': True, 'options': {'defaultType': 'swap'}, 'timeout': EXCHANGE_TIMEOUT_MS}
+    config = {
+        'enableRateLimit': True,
+        'options': {'defaultType': 'swap', 'fetchMarkets': {'types': ['linear']}},
+        'timeout': EXCHANGE_TIMEOUT_MS,
+    }
     if proxy_url:
         config['aiohttp_proxy'] = proxy_url
         config['proxies'] = {'http': proxy_url, 'https': proxy_url}
@@ -1711,9 +1715,9 @@ def get_symbol_filename(symbol):
 # 🚀 模块十：历史更新与收盘信号极速聚合 (新增融合模块)
 # =====================================================================
 
-async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url, required_days=70):
+async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url, required_days=70, return_frames=True):
     """
-    异步核心：卡点轮询收线 -> 增量更新历史 -> 严格校验连续性 -> 返回合格信号切片
+    异步核心：卡点轮询收线 -> 增量更新历史 -> 严格校验连续性 -> 返回合格信号切片或本地文件路径
     """
     log_prefix = "[SNIPE_SIGNAL]"
     logger.info(f"{log_prefix} 🚀 启动一站式数据聚合引擎...")
@@ -1764,8 +1768,8 @@ async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url,
                 break
             await asyncio.sleep(0.5)
 
-        # 4. 获取符合条件的标的 (重新 load_markets 确保拿到最新上下币状态，仅保留加密永续合约，剔除 TRADIFI_PERPETUAL 等美股/ETF合约)
-        await _retry_async(lambda: exchange.load_markets(True), "刷新市场状态", log_prefix, attempts=3, delay=1.0)
+        # 4. 获取符合条件的标的（_open_exchange 已在本次调用中新鲜加载 linear 市场，无需重复全量刷新；
+        # 仅保留加密永续合约，剔除 TRADIFI_PERPETUAL 等美股/ETF合约）
         symbols = [
             s for s in exchange.symbols
             if exchange.market(s).get('linear')
@@ -1776,42 +1780,42 @@ async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url,
         ]
         logger.info(f"{log_prefix} 🔍 全市场扫尾，发现 [{len(symbols)}] 个活跃 USDT 本位加密永续合约")
 
-        # 5. 并发拉取更新与组装核对
+        # 5. 并发拉取更新与组装核对（信号量覆盖读盘、拉取、写盘与校验全流程，避免 500+ 币同时驻留内存）
         sem = asyncio.Semaphore(12)
 
         async def _process_symbol(symbol):
-            file_name = get_symbol_filename(symbol)
-            file_path = os.path.join(DATA_DIR_V2, file_name)
+            async with sem:
+                file_name = get_symbol_filename(symbol)
+                file_path = os.path.join(DATA_DIR_V2, file_name)
 
-            df_local = pd.DataFrame()
-            start_fetch_ms = current_hour_ms - max_history_ms
-            need_fetch = True
-            updated = False
-            skipped = False
+                df_local = pd.DataFrame()
+                start_fetch_ms = current_hour_ms - max_history_ms
+                need_fetch = True
+                updated = False
+                skipped = False
 
-            # -- A. 读取本地缓存决定拉取策略 --
-            if os.path.exists(file_path):
-                try:
-                    df_local = pd.read_csv(file_path)
-                    if not df_local.empty and 'timestamp' in df_local.columns:
-                        local_last_ms = int(df_local['timestamp'].iloc[-1])
-                        if local_last_ms >= current_hour_ms:
-                            need_fetch = False
-                            skipped = True
-                        else:
-                            start_fetch_ms = max(local_last_ms - (24 * 3600 * 1000), current_hour_ms - max_history_ms)
-                except Exception as e:
-                    logger.warning(f"{log_prefix} ⚠️ {symbol} 缓存损坏，触发全量回拉: {e}")
+                # -- A. 读取本地缓存决定拉取策略 --
+                if os.path.exists(file_path):
+                    try:
+                        df_local = pd.read_csv(file_path)
+                        if not df_local.empty and 'timestamp' in df_local.columns:
+                            local_last_ms = int(df_local['timestamp'].iloc[-1])
+                            if local_last_ms >= current_hour_ms:
+                                need_fetch = False
+                                skipped = True
+                            else:
+                                start_fetch_ms = max(local_last_ms - (24 * 3600 * 1000), current_hour_ms - max_history_ms)
+                    except Exception as e:
+                        logger.warning(f"{log_prefix} ⚠️ {symbol} 缓存损坏，触发全量回拉: {e}")
 
-            df_combined = df_local
+                df_combined = df_local
 
-            # -- B. 按剩余缺口动态选最小权重 limit 并发增量拉取与原子落盘 --
-            if need_fetch:
-                all_new_klines = []
-                curr_start = start_fetch_ms
+                # -- B. 按剩余缺口动态选最小权重 limit 并发增量拉取与原子落盘 --
+                if need_fetch:
+                    all_new_klines = []
+                    curr_start = start_fetch_ms
 
-                try:
-                    async with sem:
+                    try:
                         while curr_start <= current_hour_ms:
                             need_bars = max(1, int((current_hour_ms - curr_start) // 3_600_000) + 1)
                             if need_bars <= 99:
@@ -1835,56 +1839,58 @@ async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url,
                             if len(klines) < req_limit:
                                 break
                             curr_start = klines[-1][0] + (3600 * 1000)
-                except Exception as e:
-                    logger.error(f"{log_prefix} ❌ {symbol} 数据拉取中断: {e}")
-                    return symbol, None, None, updated, skipped
+                    except Exception as e:
+                        logger.error(f"{log_prefix} ❌ {symbol} 数据拉取中断: {e}")
+                        return symbol, None, None, updated, skipped
 
-                if all_new_klines:
-                    df_new = pd.DataFrame(all_new_klines, columns=KLINE_COLS)
-                    df_combined = pd.concat([df_local, df_new], ignore_index=True) if not df_local.empty else df_new
+                    if all_new_klines:
+                        df_new = pd.DataFrame(all_new_klines, columns=KLINE_COLS)
+                        df_combined = pd.concat([df_local, df_new], ignore_index=True) if not df_local.empty else df_new
 
-                    df_combined = df_combined.drop_duplicates(subset=['timestamp'], keep='last')
-                    df_combined = df_combined.sort_values('timestamp').reset_index(drop=True)
-                    df_combined['timestamp'] = df_combined['timestamp'].astype('int64')
+                        df_combined = df_combined.drop_duplicates(subset=['timestamp'], keep='last')
+                        df_combined = df_combined.sort_values('timestamp').reset_index(drop=True)
+                        df_combined['timestamp'] = df_combined['timestamp'].astype('int64')
 
-                    # 原子磁盘写入，防止中断损坏缓存
-                    tmp_path = f"{file_path}.{uuid.uuid4().hex}.tmp"
-                    try:
-                        df_combined.tail(required_kline_count + 24).to_csv(tmp_path, index=False)
-                        _atomic_replace(tmp_path, file_path, log_prefix=log_prefix)
-                    finally:
-                        if os.path.exists(tmp_path):
-                            try:
-                                os.remove(tmp_path)
-                            except OSError:
-                                pass
-                    updated = True
+                        # 原子磁盘写入，防止中断损坏缓存
+                        tmp_path = f"{file_path}.{uuid.uuid4().hex}.tmp"
+                        try:
+                            df_combined.tail(required_kline_count + 24).to_csv(tmp_path, index=False)
+                            _atomic_replace(tmp_path, file_path, log_prefix=log_prefix)
+                        finally:
+                            if os.path.exists(tmp_path):
+                                try:
+                                    os.remove(tmp_path)
+                                except OSError:
+                                    pass
+                        updated = True
 
-            # -- C. 严格校验器 (Data Validator) --
-            if df_combined.empty:
-                return symbol, None, "数据最终为空", updated, skipped
+                # -- C. 严格校验器 (Data Validator) --
+                if df_combined.empty:
+                    return symbol, None, "数据最终为空", updated, skipped
 
-            df_combined['timestamp'] = df_combined['timestamp'].astype('int64')
-            df_check = df_combined.set_index('timestamp').sort_index()
+                df_combined['timestamp'] = df_combined['timestamp'].astype('int64')
+                df_check = df_combined.set_index('timestamp').sort_index()
 
-            # 裁剪掉超越了 current_hour_ms 的未来冗余数据（如果缓存里本来就有）
-            df_check = df_check[df_check.index <= current_hour_ms]
+                # 裁剪掉超越了 current_hour_ms 的未来冗余数据（如果缓存里本来就有）
+                df_check = df_check[df_check.index <= current_hour_ms]
 
-            if len(df_check) < required_kline_count:
-                return symbol, None, f"K线数量不足 (仅有 {len(df_check)} 根，需要 {required_kline_count} 根)", updated, skipped
+                if len(df_check) < required_kline_count:
+                    return symbol, None, f"K线数量不足 (仅有 {len(df_check)} 根，需要 {required_kline_count} 根)", updated, skipped
 
-            # 截取最后的 required_kline_count 行 (70天)
-            tail_df = df_check.tail(required_kline_count)
+                # 截取最后的 required_kline_count 行 (70天)
+                tail_df = df_check.tail(required_kline_count)
 
-            if tail_df.index[-1] != current_hour_ms:
-                return symbol, None, f"未能对齐目标收盘整点 (最后数据时间为 {_format_bj_time(tail_df.index[-1])})", updated, skipped
+                if tail_df.index[-1] != current_hour_ms:
+                    return symbol, None, f"未能对齐目标收盘整点 (最后数据时间为 {_format_bj_time(tail_df.index[-1])})", updated, skipped
 
-            time_diffs = tail_df.index.to_series().diff().dropna()
-            if not (time_diffs == 3600000).all():
-                return symbol, None, "1小时K线内部存在断层/间断", updated, skipped
+                time_diffs = tail_df.index.to_series().diff().dropna()
+                if not (time_diffs == 3600000).all():
+                    return symbol, None, "1小时K线内部存在断层/间断", updated, skipped
 
-            # 测试合格，归档入库
-            return symbol, tail_df.reset_index(), None, updated, skipped
+                # 测试合格，归档入库（流式模式仅返回已校验落盘的 CSV 路径，释放整表内存）
+                if return_frames:
+                    return symbol, tail_df.reset_index(), None, updated, skipped
+                return symbol, file_path, None, updated, skipped
 
         results = await asyncio.gather(*(_process_symbol(s) for s in symbols))
         updated_count = 0
@@ -1919,17 +1925,22 @@ async def _async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy_url,
         await _shutdown_exchange(exchange)
 
 
-def snipe_and_update_hourly_signals(target_timestamp_ms, proxy=None, required_days=70):
+def snipe_and_update_hourly_signals(target_timestamp_ms, proxy=None, required_days=70, return_frames=True):
     """
     同步接口：历史数据拉取、收线卡点等待、以及数据核验组装的终极融合方法。
 
     :param target_timestamp_ms: 目标时间戳(毫秒)，函数内部会自动将其向下取整为最近的小时边界。
     :param proxy: 代理地址 (e.g., 'http://127.0.0.1:7890')
     :param required_days: 需要连续不断的天数，默认为 70 天。
-    :return: dict 格式 {symbol: DataFrame(含timestamp等6列)}，只返回彻底合格的数据。
+    :param return_frames: True 返回 {symbol: DataFrame}（默认兼容旧调用）；False 返回 {symbol: csv_file_path} 供流式消费以大幅降低峰值内存。
+    :return: dict 格式 {symbol: DataFrame 或 csv_file_path}，只返回彻底合格的数据。
     """
     _ensure_no_running_loop()
-    return asyncio.run(_async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy, required_days))
+    return asyncio.run(
+        _async_snipe_and_update_hourly_signals(
+            target_timestamp_ms, proxy, required_days, return_frames=return_frames
+        )
+    )
 
 
 _BINANCE_FAPI_BASE = "https://fapi.binance.com"
