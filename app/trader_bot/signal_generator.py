@@ -37,7 +37,7 @@ import pandas as pd
 from common_utils import setup_logger
 from data_provider import (
     InterProcessMutex, snipe_kline_data, snipe_funding_rate_data, snipe_oi_data,
-    snipe_and_update_hourly_signals,
+    snipe_and_update_hourly_signals, fetch_pair_funding_states,
 )
 
 _SIGNAL_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'signal_data')
@@ -2238,6 +2238,10 @@ PAIR_WEIGHT = 0.20
 PAIR_HOLD_HOURS = 72
 PAIR_HOLD_HOURS_BY_SOURCE = {'pair_1671': 120, 'pair_2384': 96}
 PAIR_MAX_CONCURRENT = 5
+# 经 2021-02~2026-11 完整 5.9 年逐笔真实资金费率及 508 组参数高原验证：
+# 开仓瞬间若为“每小时结算(1h)且资金费率为负”，跳过本次开仓（K 线状态机已消耗本次触发，后续整点不追单）。
+PAIR_SKIP_1H_NEG_FUNDING = True
+PAIR_SKIP_FUNDING_INTERVAL_HOURS = 1
 PAIR_HISTORY_FILE = os.path.join(_SIGNAL_DATA_DIR, 'signal_history_pair_short.csv')
 PAIR_SIGNAL_COLS = SIGNAL_COLS + [
     'generated_at', 'source_strategies', 'source_signal_timestamp_ms', 'close_due_timestamp_ms',
@@ -2423,9 +2427,70 @@ def _sync_pair_history(history_file, new_opens, hour, generated_at, prices):
             mutex.release()
 
 
-def gen_pair_signal(proxy=None, target_time=None, history_file=None):
+def _filter_pair_hits_by_funding(hits, proxy=None, funding_states=None, logger=None):
     """
-    山寨币做空标准事件：每小时合并1671/2384，按来源持有96H/120H到期生成CLOSE。
+    过滤掉“当前每小时结算(1h)且资金费率为负”的 Pair 开仓命中。
+    返回 (kept_hits, skipped_hits, funding_notes)：
+      - kept_hits: [(symbol, price, sources), ...]
+      - skipped_hits: [(symbol, price, sources, iv_h, fr), ...]
+      - funding_notes: {symbol: "8h/+0.0100%"}（仅记录成功查到费率的币种）
+    若查询接口异常，按降级放行处理并输出警告日志，避免接口抖动阻断整点信号或到期平仓。
+    """
+    if not PAIR_SKIP_1H_NEG_FUNDING or not hits:
+        return list(hits), [], {}
+
+    log = logger or setup_logger()
+    states = funding_states
+    if states is None:
+        try:
+            states = fetch_pair_funding_states([symbol for symbol, _, _ in hits], proxy_url=proxy)
+        except Exception as exc:
+            log.warning(
+                f'[Pair/SIGNAL] 资金费率接口查询异常，本轮降级放行开仓过滤 | Reason: [{exc}]'
+            )
+            return list(hits), [], {}
+
+    kept, skipped, notes = [], [], {}
+    for symbol, price, sources in hits:
+        state = states.get(symbol) if isinstance(states, dict) else None
+        iv_raw = state.get('funding_interval_hours') if isinstance(state, dict) else None
+        fr_raw = state.get('funding_rate') if isinstance(state, dict) else None
+
+        try:
+            iv_h = int(iv_raw) if iv_raw is not None else None
+            fr = float(fr_raw) if fr_raw is not None else np.nan
+        except (TypeError, ValueError):
+            iv_h, fr = None, np.nan
+
+        if iv_h is None or not np.isfinite(fr):
+            log.warning(
+                f'[Pair/SIGNAL] 未获取到资金费率快照，按降级规则放行开仓 | '
+                f'Symbol: [{symbol}] | 来源: [{sources}]'
+            )
+            kept.append((symbol, price, sources))
+            continue
+
+        note = f'{iv_h}h/{fr:+.4%}'
+        notes[symbol] = note
+        if iv_h == PAIR_SKIP_FUNDING_INTERVAL_HOURS and fr < 0.0:
+            skipped.append((symbol, price, sources, iv_h, fr))
+            log.info(
+                f'[Pair/SIGNAL] 跳过每小时负资金费开仓 | Symbol: [{symbol}] | '
+                f'结算周期: [{iv_h}h] | 当前资金费率: [{fr:+.4%}] | 来源: [{sources}] | '
+                f'说明: 本次信号已消耗，后续整点不会追单'
+            )
+        else:
+            kept.append((symbol, price, sources))
+            log.info(
+                f'[Pair/SIGNAL] 资金费率校验通过 | Symbol: [{symbol}] | '
+                f'结算周期: [{iv_h}h] | 当前资金费率: [{fr:+.4%}] | 来源: [{sources}]'
+            )
+    return kept, skipped, notes
+
+
+def gen_pair_signal(proxy=None, target_time=None, history_file=None, funding_states=None):
+    """
+    山寨币做空标准事件：每小时合并1671/2384，跳过每小时负资金费开仓，按来源持有96H/120H到期生成CLOSE。
 
     保留 gen_pair_signal(proxy) 接口。旧 pair_signals.csv 是原始命中快照，
     不作为已生成OPEN迁移；新的持久历史开启同币种持仓锁与最大并发上限保护。
@@ -2446,15 +2511,22 @@ def gen_pair_signal(proxy=None, target_time=None, history_file=None):
     generated_at = _pair_now()
     generated_hour = generated_at.floor('h')
     new_opens = []
+    skipped_funding = []
     if hour == generated_hour:
+        filtered_hits, skipped_funding, funding_notes = _filter_pair_hits_by_funding(
+            hits, proxy=proxy, funding_states=funding_states, logger=logger
+        )
         signal_ms = int(generated_hour.value // 1_000_000)
         strategy_name = PAIR_STRATEGY_PREFIX + generated_hour.tz_convert('Asia/Shanghai').strftime('%Y%m%d%H')
-        for symbol, price, sources in hits:
+        for symbol, price, sources in filtered_hits:
             hold_hours = _pair_hold_hours(sources)
             due_ms = signal_ms + hold_hours * 3600_000
+            reason = f'Pair山寨币做空({hold_hours}H)；来源: {sources}'
+            if symbol in funding_notes:
+                reason += f'；资金费: {funding_notes[symbol]}'
             record = _build_record(
                 strategy_name, symbol, symbol.split('/')[0], 'OPEN', 'SHORT', price,
-                f'Pair山寨币做空({hold_hours}H)；来源: {sources}', signal_ms, PAIR_WEIGHT, PAIR_WEIGHT,
+                reason, signal_ms, PAIR_WEIGHT, PAIR_WEIGHT,
             )
             record.update({
                 'generated_at': generated_at.isoformat(), 'source_strategies': sources,
@@ -2468,7 +2540,10 @@ def gen_pair_signal(proxy=None, target_time=None, history_file=None):
 
     history = _sync_pair_history(history_file or PAIR_HISTORY_FILE, new_opens, generated_hour, generated_at, prices)
     history.attrs['signal_snapshot_complete'] = complete
-    logger.info(f'[Pair/SIGNAL] 整点批次: [{_fmt_bjt(hour)}] | 合并命中: [{len(new_opens)}] | 历史事件: [{len(history)}]')
+    logger.info(
+        f'[Pair/SIGNAL] 整点批次: [{_fmt_bjt(hour)}] | 原始命中: [{len(hits)}] | '
+        f'负费率跳过: [{len(skipped_funding)}] | 最终开仓候选: [{len(new_opens)}] | 历史事件: [{len(history)}]'
+    )
     return history
 
 

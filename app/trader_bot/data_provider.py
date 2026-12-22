@@ -39,6 +39,7 @@ import asyncio
 import glob
 import hashlib
 import json
+import math
 import os
 import pickle
 import re
@@ -51,6 +52,7 @@ from datetime import datetime, timedelta
 import aiohttp
 import ccxt.async_support as ccxt
 import pandas as pd
+import requests
 
 from common_utils import setup_logger
 logger = setup_logger( app_name="data_provider")
@@ -1928,6 +1930,143 @@ def snipe_and_update_hourly_signals(target_timestamp_ms, proxy=None, required_da
     """
     _ensure_no_running_loop()
     return asyncio.run(_async_snipe_and_update_hourly_signals(target_timestamp_ms, proxy, required_days))
+
+
+_BINANCE_FAPI_BASE = "https://fapi.binance.com"
+_DEFAULT_FUNDING_INTERVAL_HOURS = 8
+
+
+def _to_binance_market_id(symbol):
+    """将 ccxt 合约名（如 BARD/USDT:USDT）归一化为币安 U 本位市场 ID（如 BARDUSDT）。"""
+    return str(symbol).split(':')[0].replace('/', '').strip().upper()
+
+
+def fetch_pair_funding_states(symbol_list, proxy_url=None, timeout=10.0, attempts=3):
+    """
+    为 Pair 策略命中候选币种查询币安 U 本位合约实时资金费率与当前结算周期（小时）。
+
+    查询策略（轻量且无事件循环冲突）：
+      1. 仅在有命中币种时调用，平时 0 次请求；
+      2. GET /fapi/v1/fundingInfo 获取各币种当前生效的 fundingIntervalHours（未列出者按币安默认 8h）；
+      3. GET /fapi/v1/premiumIndex 获取各币种实时资金费率 lastFundingRate（<=5 个币逐币查，>5 个币单次全量查）；
+      4. 若上述任一接口缺失/异常，回落到 GET /fapi/v1/fundingRate?limit=2 读取最近已结算费率与结算间隔。
+
+    :return: {symbol: {'funding_interval_hours': int, 'funding_rate': float, 'market_id': str, 'source': str}}
+    """
+    symbols = [str(s).strip() for s in (symbol_list or []) if str(s).strip()]
+    if not symbols:
+        return {}
+
+    proxies = {'http': proxy_url, 'https': proxy_url} if proxy_url else None
+    max_attempts = max(1, int(attempts))
+
+    def _get_json(session, path, params=None, label=""):
+        url = f"{_BINANCE_FAPI_BASE}{path}"
+        last_err = None
+        for i in range(1, max_attempts + 1):
+            try:
+                resp = session.get(url, params=params, proxies=proxies, timeout=timeout)
+                resp.raise_for_status()
+                return resp.json()
+            except Exception as exc:
+                last_err = exc
+                if i < max_attempts:
+                    time.sleep(min(4.0, 0.8 * i))
+        logger.warning(f"[PAIR_FUNDING] ⚠️ {label or path} 连续 {max_attempts} 次失败 | 错误=[{last_err}]")
+        return None
+
+    unique_pairs = []
+    seen_sym = set()
+    for sym in symbols:
+        if sym not in seen_sym:
+            seen_sym.add(sym)
+            unique_pairs.append((sym, _to_binance_market_id(sym)))
+
+    out = {}
+    with requests.Session() as session:
+        # 1) 查询各币种当前资金费结算周期（未出现在列表中的合约按币安默认 8 小时）
+        interval_map = {}
+        funding_info_ok = False
+        fi_payload = _get_json(session, "/fapi/v1/fundingInfo", label="fundingInfo")
+        if isinstance(fi_payload, list):
+            funding_info_ok = True
+            for item in fi_payload:
+                mid = str(item.get('symbol', '')).upper()
+                iv = item.get('fundingIntervalHours')
+                if mid and iv is not None:
+                    try:
+                        interval_map[mid] = int(iv)
+                    except (TypeError, ValueError):
+                        pass
+
+        # 2) 查询当前实时资金费率（<=5 个币逐币查询权重最低；>5 个币单次全量查询）
+        premium_map = {}
+        if len(unique_pairs) > 5:
+            pi_payload = _get_json(session, "/fapi/v1/premiumIndex", label="premiumIndex(all)")
+            if isinstance(pi_payload, list):
+                for item in pi_payload:
+                    mid = str(item.get('symbol', '')).upper()
+                    if mid:
+                        premium_map[mid] = item
+        else:
+            for _, mid in unique_pairs:
+                item = _get_json(session, "/fapi/v1/premiumIndex", params={'symbol': mid}, label=f"premiumIndex({mid})")
+                if isinstance(item, dict) and item.get('symbol'):
+                    premium_map[mid] = item
+
+        # 3) 组装结果；若实时接口或周期接口缺失，则回落到最近已结算 fundingRate(limit=2)
+        for sym, mid in unique_pairs:
+            iv_h = interval_map.get(mid, _DEFAULT_FUNDING_INTERVAL_HOURS) if funding_info_ok else None
+            fr_val = None
+            source_parts = []
+
+            pi_item = premium_map.get(mid)
+            if isinstance(pi_item, dict) and pi_item.get('lastFundingRate') is not None:
+                try:
+                    cand_fr = float(pi_item['lastFundingRate'])
+                    if math.isfinite(cand_fr):
+                        fr_val = cand_fr
+                        source_parts.append('premiumIndex')
+                except (TypeError, ValueError):
+                    pass
+
+            if iv_h is None or fr_val is None:
+                hist = _get_json(
+                    session, "/fapi/v1/fundingRate",
+                    params={'symbol': mid, 'limit': 2},
+                    label=f"fundingRate({mid})",
+                )
+                if isinstance(hist, list) and hist:
+                    hist_sorted = sorted(hist, key=lambda x: int(x.get('fundingTime', 0)))
+                    if fr_val is None and hist_sorted[-1].get('fundingRate') is not None:
+                        try:
+                            cand_fr = float(hist_sorted[-1]['fundingRate'])
+                            if math.isfinite(cand_fr):
+                                fr_val = cand_fr
+                                source_parts.append('fundingRate')
+                        except (TypeError, ValueError):
+                            pass
+                    if iv_h is None and len(hist_sorted) >= 2:
+                        try:
+                            gap_h = round(
+                                (int(hist_sorted[-1]['fundingTime']) - int(hist_sorted[-2]['fundingTime'])) / 3_600_000.0
+                            )
+                            if gap_h in (1, 2, 4, 8):
+                                iv_h = int(gap_h)
+                        except (TypeError, ValueError):
+                            pass
+
+            if iv_h is not None and fr_val is not None:
+                if funding_info_ok:
+                    source_parts.insert(0, 'fundingInfo')
+                out[sym] = {
+                    'funding_interval_hours': int(iv_h),
+                    'funding_rate': float(fr_val),
+                    'market_id': mid,
+                    'source': '+'.join(source_parts) if source_parts else 'fallback',
+                }
+
+    return out
 
 # =====================================================================
 # 🚀 启动入口（已完美融通保留旧有功能与新整合功能的示例代码）
