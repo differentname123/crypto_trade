@@ -8,11 +8,14 @@
   * 订单/域名控制台: [点击访问 Spaceship 订单详情]
   * 代理专用二级域名: `proxy.easyeverything.top`
   * 惠选商城二级域名: `easy-shop.easyeverything.top`
+  * 自助接码站二级域名: `sms.easyeverything.top` *(已在 Cloudflare 配好 A 记录 → `43.131.225.155`，Proxied)*
+  * ChatGPT 换绑站二级域名: `rebind.easyeverything.top` *(已在 Cloudflare 配好 A 记录 → `43.131.225.155`，Proxied；仅做加密转发，实际业务跑在本地 Windows 电脑)*
 
 
 * ☁️ **服务器管理 (腾讯云轻量应用服务器):**
   * 公网 IPv4 地址: `43.131.225.155`
   * 硬件配置：**2GB 物理内存 + 2GB Swap 虚拟内存 (总容量 4GB)**
+  * 防火墙已额外放行：`TCP 7000`（供 `frps` 内网穿透加密隧道接入，映射端口 `18092` 仅绑定服务器内部回环 `127.0.0.1`，不对外暴露）
   * 服务器控制台: [点击访问 腾讯云 Lighthouse 实例详情]
 
 
@@ -21,15 +24,19 @@
 
 ## 二、 Web 网页端与 API 服务 (Nginx 统一接管)
 
-本模块包含 **Alpha 加密页面 (`crypto`)**、**带单检测页面 (`copy-sweep`)**，以及 **极简惠选商城 (`easy-shop`)** 与其后端服务。
+本模块包含 **Alpha 加密页面 (`crypto`)**、**带单检测页面 (`copy-sweep`)**、**极简惠选商城 (`easy-shop`)**、**自助接码站 (`hero-sms`)** 及其后端服务，以及 **ChatGPT 邮箱自助换绑中转 (`chatgpt-rebind`)**。
 
 ### 1. 整体架构 (多子域名分发)
 
-* **链路走向:** 用户访问不同子域名 ➔ Cloudflare (仅 CDN/HTTPS) ➔ Nginx (服务器80端口) ➔ 对应前端目录或本地后端。
+* **链路走向:** 用户访问不同子域名 ➔ Cloudflare (仅 CDN/HTTPS) ➔ Nginx (服务器80端口) ➔ 对应前端目录、本地后端或内网穿透隧道。
 * **Nginx 路由规则:**
   * **前端 `crypto`:** 匹配根目录，返回 `/var/www/alpha-web/`，API 请求转发至本地 `8000` 端口。
   * **前端 `copy-sweep`:** 匹配根目录，返回 `/var/www/copy-sweep-web/`，API 请求转发至本地 `8000` 端口。
   * **全栈 `easy-shop`:** 匹配全站路由，全部反向代理至本地 **`8001` 端口**（FastAPI 统管前端静态文件与 `/api/` 接口；Nginx 独立配置并内置了核心高危接口限流防刷保护，防止官方拉黑 PID）。
+  * **全栈 `hero-sms`:** 匹配全站路由，全部反向代理至本地 **`8090` 端口**（FastAPI 统管买家接码单页与 `/api/sms/` 接口；Nginx 独立配置仅信任 Cloudflare 官方 IP 段还原真实 IP + 分级限流 + 禁缓存；应用层内置内存有界的单 IP 限频与 5 分钟 10 次无效卡密锁定）。
+  * **中转转发 `chatgpt-rebind`:** 匹配 `rebind.easyeverything.top` 全站路由，反向代理至服务器内部回环 **`127.0.0.1:18092` 端口**，再由本机常驻的 **`frps`（`TCP 7000` 强制 TLS + Token 鉴权加密隧道）** 实时透传回**家里 Windows 电脑的 `127.0.0.1:8092`**。
+    * 首尔服务器只做纯流量转发与安全防护（仅信任 Cloudflare 官方网段还原真实访客 IP、分级限流、禁缓存、屏蔽接口文档与敏感文件扫描、本地电脑离线时接口返回清晰 503 提示），**不存任何业务数据、卡密或浏览器文件**；
+    * 所有浏览器自动执行、卡密数据库与账号档案目录均留在家里 Windows 电脑本地。
 
 
 
@@ -46,6 +53,18 @@
 | **商城核心私有配置** | `/root/easy_shop_web/mobile_web/config.local.json` | **商城唯一真相源**：修改端口 (8001)、拼多多凭据、Mongo 认证与日志等级 |
 | **商城独立 Nginx 配置** | `/etc/nginx/sites-available/easy-shop` | 商城专属反向代理与核心接口限流防护规则（软链至 `sites-enabled`） |
 | **商城系统服务** | `/etc/systemd/system/easy-shop.service` | 商城后台常驻与开机自启服务（运行于 `8001` 端口） |
+| **自助接码站代码** | `/root/virtual_shop/tools/hero_sms/` | 独立接码模块（启动入口 `run.py`，依赖 `requirements.txt` 约 17MB） |
+| **接码站运维脚本** | `/root/virtual_shop/tools/hero_sms/deploy/` | `deploy.sh`（一键更新体检）、`gen_codes.sh`（生成卡密 `.txt`） |
+| **接码站私有配置** | `/root/virtual_shop/tools/hero_sms/config.local.json` | 修改 `api_key`、`max_price`、`support_qq`、私密管理页 `admin_path`、端口 `8090` |
+| **接码站数据库** | `/root/virtual_shop/logs/hero_sms.db` | SQLite 卡密与收码台账（每日 04:00 自动备份至 `/root/backups/hero_sms/`） |
+| **接码站日志与发卡导出** | `/root/virtual_shop/logs/hero_sms.log` | 全节点滚动日志（10MB×10 份）；导出卡密 `.txt` 在同目录 `exports/` 下 |
+| **接码站 Nginx 配置** | `/etc/nginx/sites-available/hero-sms` | 反向代理 `8090` + 真实 IP 限流防刷（软链至 `sites-enabled`） |
+| **接码站系统服务** | `/etc/systemd/system/hero-sms.service` | 单进程常驻与开机自启（`8090` 端口，`MemoryMax=256M`） |
+| **内网穿透服务端 (frps)** | `/usr/local/bin/frps` | `v0.72.0` 穿透中转主程序（与本地电脑 `frpc.exe` 同版本） |
+| **内网穿透服务端配置** | `/etc/frp/frps.toml` | 监听 `7000` 端口、强制 TLS + Token 鉴权、仅映射 `127.0.0.1`（预留 `18000–18199` 端口段） |
+| **内网穿透系统服务** | `/etc/systemd/system/frps.service` | `frps` 常驻与开机自启（极轻量，内存上限 `MemoryMax=128M`） |
+| **换绑站 Nginx 配置** | `/etc/nginx/sites-available/chatgpt-rebind` | `rebind.easyeverything.top` 转发至 `127.0.0.1:18092` + Cloudflare 真实 IP 限流防护（软链至 `sites-enabled`） |
+| **换绑站云端部署脚本** | `/root/virtual_shop/tools/chatgpt_rebind/deploy/` | `setup_seoul_relay.sh`（一键配置/升级 `frps` 与 Nginx）与 `chatgpt-rebind.nginx.conf` 模板 |
 
 ### 3. 标准运维与通用部署流程
 
@@ -99,6 +118,80 @@ systemctl restart easy-shop
   ```bash
   /root/easy_shop_web/mobile_web/venv/bin/python /root/easy_shop_web/mobile_web/run.py --check-mongo
   ```
+
+🟢 **自助接码站运维 (`hero-sms` — `https://sms.easyeverything.top/`)**
+
+* **一键部署 / 更新代码（每次更新只跑这一行）：**
+  ```bash
+  bash /root/virtual_shop/tools/hero_sms/deploy/deploy.sh
+  ```
+
+* **生成卡密文件（必须在首尔服务器生成，导出在 `/root/virtual_shop/logs/exports/`）：**
+  ```bash
+  # 生成 20 张纯卡密 .txt（每行 1 张，直接导入自动发卡平台）
+  bash /root/virtual_shop/tools/hero_sms/deploy/gen_codes.sh 20 "16688第一批"
+  # 附带直达网址（适合微信 / 闲鱼单发）
+  bash /root/virtual_shop/tools/hero_sms/deploy/gen_codes.sh 10 "微信散客" --url
+  ```
+
+* **下载数据库与日志（售后核对 / 丢给 AI 分析）：**
+  * 数据库位置：`/root/virtual_shop/logs/hero_sms.db`（每日 04:00 自动备份在 `/root/backups/hero_sms/`）
+  * 日志位置：`/root/virtual_shop/logs/hero_sms.log`
+  * 在**本地 Windows PowerShell** 直接一行下载两份文件（或用 FinalShell/Xshell 左侧打开 `/root/virtual_shop/logs/` 右键下载）：
+    ```powershell
+    scp root@43.131.225.155:/root/virtual_shop/logs/hero_sms.db root@43.131.225.155:/root/virtual_shop/logs/hero_sms.log .
+    ```
+
+* **修改配置 / 启停 / 看实时日志：**
+  ```bash
+  nano /root/virtual_shop/tools/hero_sms/config.local.json
+  systemctl restart hero-sms.service   # 改配置后必重启
+  systemctl status hero-sms.service
+  tail -n 100 -f /root/virtual_shop/logs/hero_sms.log
+  ```
+
+* **云端私密卡密查询与作废页（仅自己存书签直开，免口令，普通用户不可见）：**
+  * 地址：`https://sms.easyeverything.top/<config.local.json 里的 admin_path>`（`deploy.sh` 自动生成并保留，勿外泄）
+  * 忘记网址时查一行：`grep admin_path /root/virtual_shop/tools/hero_sms/config.local.json`
+
+* **查余额 / 看榜单 / 查列表 / 退款前废码：**
+  ```bash
+  cd /root/virtual_shop
+  /root/virtual_shop/tools/hero_sms/venv/bin/python -m tools.hero_sms.cli balance
+  /root/virtual_shop/tools/hero_sms/venv/bin/python -m tools.hero_sms.cli rank
+  /root/virtual_shop/tools/hero_sms/venv/bin/python -m tools.hero_sms.cli list
+  /root/virtual_shop/tools/hero_sms/venv/bin/python -m tools.hero_sms.cli void HS-XXXX-XXXX-XXXX
+  ```
+
+🟢 **ChatGPT 邮箱自助换绑中转运维 (`chatgpt-rebind` — `https://rebind.easyeverything.top/`)**
+
+> ⚠️ **架构分工提醒（切勿与接码站混淆）**：接码站 (`hero-sms`) 的数据库和卡密在首尔服务器；而**换绑站 (`chatgpt-rebind`) 的卡密生成、数据库 (`logs/chatgpt_rebind.db`)、浏览器自动化都在家里 Windows 电脑本机运行**，首尔服务器只负责 `frps + Nginx` 中转，**不需要也不应该在首尔服务器生成换绑卡密**。平时只需在家里电脑直接运行 `tools/chatgpt_rebind/run.py`（它会自动拉起并守护 `frpc` 隧道）和 `tools/chatgpt_rebind/keys.py`（制卡/查记录）。
+
+* **检查中转服务状态与隧道是否已连通（看到 `7000` 和 `127.0.0.1:18092` 同时在监听即代表家里电脑已连上）：**
+  ```bash
+  systemctl status frps.service
+  ss -tlnp | grep -E '7000|18092'
+  ```
+
+* **重启 `frps` / 查看实时连接日志：**
+  ```bash
+  systemctl restart frps.service
+  journalctl -u frps.service -n 50 -f
+  ```
+
+* **忘记隧道连接令牌时查看一行（换新电脑配置本地 `tools/chatgpt_rebind/tunnel/frpc.toml` 时需要核对）：**
+  ```bash
+  grep auth.token /etc/frp/frps.toml
+  ```
+
+* **更新云端中转模板（如后续调整了限流或 Nginx 规则，拉代码后直接重跑一键脚本，会自动沿用现有令牌）：**
+  ```bash
+  cd /root/virtual_shop && git pull
+  bash /root/virtual_shop/tools/chatgpt_rebind/deploy/setup_seoul_relay.sh
+  ```
+
+* **后续新增其他“本地电脑透传到 `.top` 域名”的工具：**
+  首尔的 `frps` 已预留 `18000–18199` 内部回环端口段，无需再装第二套 `frps`——只需给新工具分配一个新回环端口（如 `18093`）、补一段 Nginx 站点配置并在本地加对应 `frpc.toml` 即可复用。
 
 🔵 **Nginx 配置重载 (改路由/域名/防护规则后必做)**
 
@@ -288,3 +381,51 @@ mongorestore --uri="mongodb://localUser:localPassword123@localhost:27017/?authSo
      /root/easy_shop_web/mobile_web/venv/bin/python /root/easy_shop_web/mobile_web/run.py --check-mongo
      ```
   4. 修改了 `config.local.json` 后，必须执行 `systemctl restart easy-shop.service` 使配置生效。
+
+
+
+---
+
+### 🚨 故障 4：自助接码站 (`hero-sms`) 无法出号、报错 429 或发卡查不到
+
+* **根本原因：**
+  1. **发卡查不到/提示卡密不存在**：误在本地 Windows 电脑执行了 `cli gen`，云端 SQLite `/root/virtual_shop/logs/hero_sms.db` 里并没有这张卡密。
+  2. **报错 503 / 无法出号**：Hero-SMS 余额不足、全线缺号、进货价高于 `max_price` 封顶价，或 `config.local.json` 中 `api_key` 配置有误。
+  3. **报错 429 请求过于频繁**：触发了 `/etc/nginx/sites-available/hero-sms` 的单 IP 防刷限流（领号/换号 `2r/s`，查码轮询 `5r/s`）。
+* **解决方案：**
+  1. **确认是在首尔服务器生成卡密**，并查看库内卡密与余额：
+     ```bash
+     cd /root/virtual_shop
+     /root/virtual_shop/tools/hero_sms/venv/bin/python -m tools.hero_sms.cli balance
+     /root/virtual_shop/tools/hero_sms/venv/bin/python -m tools.hero_sms.cli list
+     ```
+  2. 查看实时日志与榜单刷新状态：
+     ```bash
+     journalctl -u hero-sms.service -n 50 -f
+     curl -s http://127.0.0.1:8090/api/health
+     ```
+  3. 修改 `config.local.json`（如调高 `max_price`）后，必须执行 `systemctl restart hero-sms.service` 使新配置生效。
+
+---
+
+### 🚨 故障 5：ChatGPT 换绑站 (`rebind.easyeverything.top`) 报 503 服务离线、502 或打不开
+
+* **根本原因：**
+  1. **家里 Windows 电脑未运行服务或断网休眠**（最常见）：`tools/chatgpt_rebind/run.py` 没开，或电脑断网导致 `frpc` 隧道断开，首尔服务器上的 `127.0.0.1:18092` 无人接听。
+  2. **首尔服务器 `frps.service` 未运行或 Nginx 配置异常**。
+  3. **腾讯云轻量防火墙未放行 `TCP 7000` 端口**，或本地 `tools/chatgpt_rebind/tunnel/frpc.toml` 与首尔 `/etc/frp/frps.toml` 中的 `token` 不一致导致握手被拒。
+* **解决方案：**
+  1. **先看家里 Windows 电脑**：确认 `tools/chatgpt_rebind/run.py` 处于运行状态，且终端日志出现「公网穿透已连通」提示（无持续重连报错）。
+  2. **再查首尔服务器隧道状态与日志**：
+     ```bash
+     systemctl status frps.service
+     ss -tlnp | grep -E '7000|18092'   # 正常应同时看到 :7000 和 127.0.0.1:18092
+     journalctl -u frps.service -n 50 --no-pager
+     ```
+     若仅看到 `:7000` 没看到 `127.0.0.1:18092`，说明家里电脑还没连上来（检查家里网络、腾讯云防火墙是否放行 `TCP 7000`、以及两端 `token` 是否一致）。
+  3. **确认首尔本机转发通不通**：
+     ```bash
+     curl -s http://127.0.0.1:18092/api/health
+     # 正常应返回 {"ok":true}（或含本机统计的 JSON）
+     ```
+  4. 如确认是首尔侧进程异常，执行 `systemctl restart frps.service && systemctl reload nginx` 恢复。
